@@ -1,0 +1,34 @@
+{
+    "name": "libxa/livelib",
+    "description": "Reactive server-driven components for LibxaFrame — like Livewire but framework-native.",
+    "license": "MIT",
+    "keywords": ["libxa", "livewire", "reactive", "components", "real-time"],
+    "require": {
+        "php": "^8.3"
+    },
+    "require-dev": {
+        "pestphp/pest": "^2.0",
+        "phpunit/phpunit": "^10.0"
+    },
+    "autoload": {
+        "psr-4": {
+            "Libxa\\LiveLib\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Tests\\": "tests/"
+        }
+    },
+    "extra": {
+        "libxa": {
+            "providers": [
+                "Libxa\\LiveLib\\LiveLibServiceProvider"
+            ]
+        }
+    },
+    "config": {
+        "optimize-autoloader": true,
+        "sort-packages": true
+    }
+}
