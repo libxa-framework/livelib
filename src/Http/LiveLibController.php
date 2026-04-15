@@ -80,11 +80,11 @@ class LiveLibController
                 return $this->error("Unknown action type [{$type}].", $id);
             }
 
-            // ── 6. Dehydrate (strips UploadedFile objects automatically) ──
-            $dehydrated = Hydrator::dehydrate($instance);
-
-            // ── 7. Re-render ──────────────────────────────────────────────
+            // ── 6. Re-render ──────────────────────────────────────────────
             $html = $instance->render();
+
+            // ── 7. Dehydrate (strips UploadedFile objects automatically) ──
+            $dehydrated = Hydrator::dehydrate($instance);
 
             return json([
                 'type'     => 'patch',

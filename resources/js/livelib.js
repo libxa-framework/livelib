@@ -25,6 +25,9 @@
             this.loading    = new Set();
             /** @type {Map<string, ReturnType<typeof setTimeout>>} */
             this.debounces  = new Map();
+            /** @type {Map<string, number>} */
+            this.lastProcessedRequestId = new Map();
+            this.requestCount = 0;
         }
 
         // ── Bootstrap ───────────────────────────────────────────────────
@@ -72,13 +75,21 @@
                 };
             });
 
-            // lib:model  (text, select, textarea — NOT file)
-            root.querySelectorAll('[lib\\:model]:not(input[type="file"])').forEach(el => {
-                const prop   = el.getAttribute('lib:model');
+            // lib:model + lib:model.lazy  (text, select, textarea — NOT file)
+            // NOTE: [lib\:model] does NOT match [lib:model.lazy] — they are
+            // different attribute names, so we query both and deduplicate.
+            const modelEls = new Set([
+                ...root.querySelectorAll('[lib\\:model]:not(input[type="file"])'),
+                ...root.querySelectorAll('[lib\\:model\\.lazy]:not(input[type="file"])'),
+            ]);
+
+            modelEls.forEach(el => {
                 const isLazy = el.hasAttribute('lib:model.lazy');
+                const prop   = isLazy
+                    ? el.getAttribute('lib:model.lazy')
+                    : el.getAttribute('lib:model');
                 const evt    = isLazy ? 'change' : 'input';
 
-                // Remove old listener cleanly by cloning only when needed
                 el.addEventListener(evt, e => {
                     this._debounceUpdate(id, prop, e.target.value);
                 });
@@ -147,8 +158,15 @@
         }
 
         _sendUpdateProperty(id, prop, value) {
+            const requestId = ++this.requestCount;
             this._startLoading(id);
-            this._send({ type: 'update_property', id, property: prop, value });
+            this._send({ 
+                type: 'update_property', 
+                id, 
+                property: prop, 
+                value,
+                requestId 
+            });
         }
 
         // ── Action parsing + calling ──────────────────────────────────────
@@ -185,19 +203,45 @@
                 return;
             }
 
-            // Gather current input values to send alongside the call
+            // CRITICAL: Since we are about to call a direct method, any 
+            // pending debounced property updates for this component are 
+            // now obsolete. Cancel them to prevent older state from 
+            // overwriting our results later.
+            [...this.debounces.keys()].forEach(key => {
+                if (key.startsWith(id + '::')) {
+                    clearTimeout(this.debounces.get(key));
+                    this.debounces.delete(key);
+                }
+            });
+
+            // Gather current input values (both lib:model and lib:model.lazy)
+            // to send alongside the call so server always has the latest DOM values.
             const inputs = {};
             const comp   = this.components.get(id);
             if (comp) {
-                comp.el.querySelectorAll('[lib\\:model]:not(input[type="file"])')
-                    .forEach(el => {
-                        const p = el.getAttribute('lib:model');
-                        if (p) inputs[p] = el.value;
-                    });
+                const inputEls = new Set([
+                    ...comp.el.querySelectorAll('[lib\\:model]:not(input[type="file"])'),
+                    ...comp.el.querySelectorAll('[lib\\:model\\.lazy]:not(input[type="file"])'),
+                ]);
+                inputEls.forEach(el => {
+                    const isLazy = el.hasAttribute('lib:model.lazy');
+                    const p = isLazy
+                        ? el.getAttribute('lib:model.lazy')
+                        : el.getAttribute('lib:model');
+                    if (p) inputs[p] = el.value;
+                });
             }
 
+            const requestId = ++this.requestCount;
             this._startLoading(id);
-            this._send({ type: 'call', id, method, params, inputs });
+            this._send({ 
+                type: 'call', 
+                id, 
+                method, 
+                params, 
+                inputs,
+                requestId 
+            });
         }
 
         // ── File upload ──────────────────────────────────────────────────
@@ -239,7 +283,7 @@
             }
 
             // Upload succeeded — now tell the server about the token
-            this._send({ type: 'update_property', id, property: prop, value: token });
+            this._sendUpdateProperty(id, prop, token);
         }
 
         // ── HTTP transport ────────────────────────────────────────────────
@@ -259,6 +303,9 @@
             };
 
             try {
+                const requestId = payload.requestId;
+                console.log(`[LiveLib] Sending ${payload.type}${payload.method ? (': ' + payload.method) : ''} [ID: ${requestId}]`, payload.state);
+
                 const resp = await fetch(this.endpoint, {
                     method:  'POST',
                     headers: {
@@ -270,22 +317,20 @@
                     body: JSON.stringify(payload),
                 });
 
-                // Guard against non-JSON (PHP fatal errors, redirects, etc.)
-                const ct = resp.headers.get('content-type') || '';
-                if (!ct.includes('application/json')) {
-                    const txt = await resp.text();
-                    console.error('[LiveLib] Non-JSON response:', txt);
-                    this._toast('Server error — check PHP logs.', 'error');
-                    this._stopLoading(data.id);
+                if (resp.status === 422) {
+                    const result = await resp.json();
+                    this._handleError(result, payload.id);
                     return;
+                }
+
+                if (!resp.ok) {
+                    throw new Error(`Server returned ${resp.status}`);
                 }
 
                 const result = await resp.json();
-
-                if (!resp.ok) {
-                    this._handleError(result, data.id);
-                    return;
-                }
+                
+                // Track request ID in the result so handleMessage knows it
+                result._requestId = requestId;
 
                 this._handleMessage(result);
 
@@ -299,13 +344,24 @@
         // ── Message handling ─────────────────────────────────────────────
 
         _handleMessage(msg) {
-            if (msg.type === 'patch') {
-                this._applyPatch(msg);
+            if (!msg.id) return;
+
+            // ── Request Sequencing ────────────────────────────────────────────
+            // Ensure we don't process a stale response that arrived late
+            const lastId = this.lastProcessedRequestId.get(msg.id) || 0;
+            if (msg._requestId && msg._requestId < lastId) {
+                console.warn(`[LiveLib] Discarding stale response for component ${msg.id} (Got: ${msg._requestId}, Last: ${lastId})`);
+                this._stopLoading(msg.id);
+                return;
+            }
+            if (msg._requestId) {
+                this.lastProcessedRequestId.set(msg.id, msg._requestId);
             }
 
-            if (msg.type === 'error') {
+            if (msg.type === 'patch') {
+                this._applyPatch(msg);
+            } else if (msg.type === 'error') {
                 this._handleError(msg, msg.id);
-                return;
             }
 
             // Dispatch browser events queued by the component
@@ -326,11 +382,18 @@
         }
 
         _handleError(msg, id) {
-            console.error('[LiveLib] Server error:', msg.message, msg.errors);
-
             if (msg.errors) {
-                const comp = this.components.get(id);
-                if (comp) this._renderValidationErrors(comp.el, msg.errors);
+                console.error('[LiveLib] Validation Error:', msg.message);
+                Object.keys(msg.errors).forEach(key => {
+                    console.error(`  - ${key}: ${msg.errors[key].join(', ')}`);
+                });
+            } else {
+                console.error('[LiveLib] Server error:', msg.message || 'Unknown error');
+            }
+
+            const comp = this.components.get(id);
+            if (comp && msg.errors) {
+                this._renderValidationErrors(comp.el, msg.errors);
             }
 
             this._toast(msg.message || 'An error occurred.', 'error');
@@ -361,10 +424,10 @@
 
         _morph(root, newHtml) {
             // Remember which element has focus and its current value
-            const activeEl      = document.activeElement;
-            const activeId      = activeEl?.id || null;
-            const activeName    = activeEl?.getAttribute('name') || null;
-            const activeVal     = activeEl?.value ?? null;
+            const activeEl       = document.activeElement;
+            const activeId       = activeEl?.id || null;
+            const activeName     = activeEl?.getAttribute('name') || null;
+            const activeVal      = activeEl?.value ?? null;
             const activeSelStart = activeEl?.selectionStart ?? null;
             const activeSelEnd   = activeEl?.selectionEnd   ?? null;
 
@@ -372,42 +435,57 @@
             const parser = new DOMParser();
             const doc    = parser.parseFromString(newHtml.trim(), 'text/html');
             const newEl  = [...doc.body.childNodes].find(n => n.nodeType === 1);
-            if (!newEl) return;
+            
+            if (!newEl) {
+                console.warn('[LiveLib] Morph failed: No root element found in response HTML.');
+                return;
+            }
 
-            // Apply outer attributes
-            // Remove attrs that no longer exist
+            // ── 1. Reconcile Attributes ───────────────────────────────────────
+            // Remove attributes that no longer exist (except data-ll-* ones)
             [...root.attributes].forEach(attr => {
-                if (!newEl.hasAttribute(attr.name)) root.removeAttribute(attr.name);
+                if (!attr.name.startsWith('data-ll-') && !newEl.hasAttribute(attr.name)) {
+                    root.removeAttribute(attr.name);
+                }
             });
-            // Set/update new attrs (but keep data-ll-* so component identity is stable)
+
+            // Set/update attributes from the new element (except data-ll-*)
             [...newEl.attributes].forEach(attr => {
                 if (!attr.name.startsWith('data-ll-')) {
                     root.setAttribute(attr.name, attr.value);
                 }
             });
 
+            // ── 2. Reconcile Content ──────────────────────────────────────────
+            // If the new element from the server is basically the same tag as the 
+            // current wrapper root, we replace innerHTML.
             root.innerHTML = newEl.innerHTML;
 
-            // Restore focus + cursor position
+            console.log(`[LiveLib] Patch Applied: ${root.dataset.llComponent} (#${root.dataset.llId})`);
+
+            // ── 3. Restore Focus & Cursor ─────────────────────────────────────
+            const restore = (el) => {
+                if (!el || el === document.activeElement) return;
+                
+                el.focus();
+                
+                // CRITICAL GUARD: Only restore the old value if the server 
+                // didn't explicitly change it to something else.
+                // If the new DOM already has a different value, the server won.
+                const newValueOnDisk = el.value;
+                if (activeVal !== null && newValueOnDisk === activeVal) {
+                    el.value = activeVal;
+                }
+
+                if (activeSelStart !== null && el.setSelectionRange) {
+                    try { el.setSelectionRange(activeSelStart, activeSelEnd); } catch (_) {}
+                }
+            };
+
             if (activeId) {
-                const restored = document.getElementById(activeId);
-                if (restored && restored !== document.activeElement) {
-                    restored.focus();
-                    if (activeVal !== null && 'value' in restored) {
-                        restored.value = activeVal;
-                    }
-                    if (activeSelStart !== null && restored.setSelectionRange) {
-                        try { restored.setSelectionRange(activeSelStart, activeSelEnd); } catch (_) {}
-                    }
-                }
+                restore(document.getElementById(activeId));
             } else if (activeName) {
-                const restored = root.querySelector(`[name="${activeName}"]`);
-                if (restored) {
-                    restored.focus();
-                    if (activeVal !== null && 'value' in restored) {
-                        restored.value = activeVal;
-                    }
-                }
+                restore(root.querySelector(`[name="${activeName}"]`));
             }
         }
 
@@ -420,7 +498,7 @@
             Object.entries(errors).forEach(([field, messages]) => {
                 const msgs = Array.isArray(messages) ? messages : [messages];
                 const input = root.querySelector(
-                    `[lib\\:model="${field}"], [name="${field}"]`
+                    `[lib\\:model="${field}"], [lib\\:model\\.lazy="${field}"], [name="${field}"]`
                 );
                 if (!input) return;
 

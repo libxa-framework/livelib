@@ -93,13 +93,13 @@ class LiveLibServiceProvider extends ServiceProvider
 
             return <<<PHP
 <?php
-(function() use (\$__data) {
     \$__ll_class   = \\Libxa\\LiveLib\\ComponentRegistry::getClass({$name});
     \$__ll_id      = 'll-' . uniqid();
     \$__ll_inst    = new \$__ll_class();
     \$__ll_inst->id = \$__ll_id;
 
     \$__ll_props = {$props};
+    \$__ll_props = is_array(\$__ll_props) ? \$__ll_props : [];
     \$__ll_inst->fill(\$__ll_props);
     \$__ll_inst->mount(\$__ll_props);
 
@@ -113,7 +113,6 @@ class LiveLibServiceProvider extends ServiceProvider
        . '>';
     echo \$__ll_inst->render();
     echo '</div>';
-})();
 ?>
 PHP;
         });
